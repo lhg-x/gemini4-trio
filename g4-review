@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+"""Read-only hard-gate code reviewer powered by Antigravity CLI (`agy`)."""
+
+import argparse
+import fnmatch
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+NOISY_FILE_PATTERNS = (
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "Cargo.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+)
+
+MAX_META_BYTES = 16384
+
+READ_ONLY_SETTINGS = json.dumps(
+    {
+        "permissions": {
+            "deny": [
+                "write_file(*)",
+                "command(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)",
+            ],
+            "allow": ["read_file(*)"],
+        }
+    },
+    separators=(",", ":"),
+)
+
+REVIEW_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["PASS", "BLOCK"]},
+            "summary": {"type": "string"},
+            "blocking": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string"},
+                        "issue": {"type": "string"},
+                        "trigger": {"type": "string"},
+                        "fix": {"type": "string"},
+                    },
+                    "required": ["file", "issue", "trigger", "fix"],
+                },
+            },
+            "suggestions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string"},
+                        "note": {"type": "string"},
+                    },
+                    "required": ["file", "note"],
+                },
+            },
+        },
+        "required": ["verdict", "summary", "blocking", "suggestions"],
+    },
+    separators=(",", ":"),
+)
+
+
+def is_noisy_file(rel_path: str) -> bool:
+    """Return True if a path matches noisy lockfile or build artifact patterns."""
+    name = Path(rel_path).name
+    for pattern in NOISY_FILE_PATTERNS:
+        if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel_path, pattern):
+            return True
+    return False
+
+
+def git_exclude_pathspecs() -> List[str]:
+    """Build git pathspecs that exclude noisy files while matching all others."""
+    specs = ["."]
+    for pattern in NOISY_FILE_PATTERNS:
+        specs.append(f":(glob,exclude){pattern}")
+        specs.append(f":(glob,exclude)**/{pattern}")
+    return specs
+
+
+def run_cmd(
+    cmd: List[str],
+    cwd: Path,
+    timeout: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+    """Run a subprocess non-interactively with UTF-8 replacement decoding."""
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def run_git(args: List[str], cwd: Path, text: bool = True) -> Any:
+    """Execute a git command and raise RuntimeError on non-zero exit."""
+    cmd = ["git", *args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        encoding="utf-8" if text else None,
+        errors="replace" if text else None,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr if text else proc.stderr.decode("utf-8", errors="replace")
+        out = proc.stdout if text else proc.stdout.decode("utf-8", errors="replace")
+        detail = err.strip() or out.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"git {' '.join(args[:3])} failed: {detail}")
+    return proc.stdout
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int) -> Tuple[str, bool]:
+    """Truncate text so its UTF-8 encoding does not exceed max_bytes."""
+    if max_bytes <= 0:
+        return "", bool(text)
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, False
+    truncated = raw[:max_bytes].decode("utf-8", errors="ignore")
+    last_nl = truncated.rfind("\n")
+    if last_nl > 0 and last_nl > len(truncated) // 2:
+        truncated = truncated[:last_nl]
+    return truncated, True
+
+
+def cap_meta_text(text: str, label: str) -> str:
+    """Bound status/stat metadata blocks so oversized repos cannot overflow argv."""
+    clipped, was_clipped = truncate_utf8_bytes(text, MAX_META_BYTES)
+    if was_clipped:
+        return f"{clipped}\n[...{label} truncated at {MAX_META_BYTES} bytes...]"
+    return clipped
+
+
+def read_text_file_bounded(path: Path, max_bytes: int) -> Tuple[Optional[str], bool, Optional[str]]:
+    """Read at most max_bytes (+ small probe) from a text file safely."""
+    try:
+        with path.open("rb") as f:
+            sample = f.read(min(8192, max_bytes + 1))
+            if b"\x00" in sample:
+                return None, False, "binary file skipped"
+            if len(sample) > max_bytes:
+                text, _ = truncate_utf8_bytes(sample.decode("utf-8", errors="replace"), max_bytes)
+                return text, True, None
+            remaining = max_bytes - len(sample)
+            rest = f.read(remaining + 1) if remaining >= 0 else b""
+        data = sample + rest
+        decoded = data.decode("utf-8", errors="replace")
+        text, was_truncated = truncate_utf8_bytes(decoded, max_bytes)
+        return text, was_truncated, None
+    except OSError as exc:
+        return None, False, f"read error: {exc}"
+
+
+def collect_explicit_files(target_dir: Path, files: List[str], max_bytes: int) -> Dict[str, Any]:
+    """Collect contents for explicitly specified files within max_bytes budget."""
+    stat_lines: List[str] = []
+    body_parts: List[str] = []
+    used_bytes = 0
+    was_truncated = False
+
+    for raw_path in files:
+        p = Path(raw_path)
+        full_path = p if p.is_absolute() else (target_dir / p)
+        if not full_path.exists():
+            raise FileNotFoundError(f"File not found: {raw_path}")
+        if not full_path.is_file():
+            raise ValueError(f"Not a regular file: {raw_path}")
+        try:
+            display_path = str(full_path.resolve().relative_to(target_dir))
+        except ValueError:
+            display_path = str(full_path)
+
+        size = full_path.stat().st_size
+        stat_lines.append(f"- {display_path} ({size} bytes)")
+
+        if is_noisy_file(display_path):
+            entry = f"=== File: {display_path} ===\n[Skipped noisy lock/artifact file body]\n"
+            body_parts.append(entry)
+            used_bytes += len(entry.encode("utf-8", errors="replace"))
+            continue
+
+        remaining = max_bytes - used_bytes
+        if remaining <= 256:
+            was_truncated = True
+            continue
+
+        header = f"=== File: {display_path} ===\n"
+        header_bytes = len(header.encode("utf-8"))
+        content, file_truncated, skip_reason = read_text_file_bounded(full_path, max(0, remaining - header_bytes))
+        if skip_reason:
+            entry = f"{header}[{skip_reason}]\n"
+        else:
+            entry = f"{header}{content}\n"
+            if file_truncated:
+                was_truncated = True
+        body_parts.append(entry)
+        used_bytes += len(entry.encode("utf-8", errors="replace"))
+
+    body = "\n".join(body_parts).strip()
+    if was_truncated:
+        body += (
+            f"\n\n[TRUNCATED: inline file content reached {max_bytes} bytes limit; "
+            "inspect remaining files via read_file based on the file list above.]"
+        )
+
+    return {
+        "mode_label": "Explicit files review",
+        "review_cwd": target_dir,
+        "status": "",
+        "stat": cap_meta_text("\n".join(stat_lines), "file list"),
+        "body": body,
+        "has_changes": bool(stat_lines),
+    }
+
+
+def collect_git_changes(
+    target_dir: Path,
+    staged: bool,
+    base_ref: Optional[str],
+    max_bytes: int,
+) -> Dict[str, Any]:
+    """Collect repository-wide git diff, status, stat, and untracked text files."""
+    try:
+        inside = run_git(["rev-parse", "--is-inside-work-tree"], target_dir).strip()
+        if inside != "true":
+            raise RuntimeError("not inside work tree")
+        repo_root = Path(run_git(["rev-parse", "--show-toplevel"], target_dir).strip()).resolve()
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Directory '{target_dir}' is not a valid Git work tree ({exc}). "
+            "Use --files <path...> to review specific files outside Git."
+        )
+
+    excludes = git_exclude_pathspecs()
+    has_head = run_cmd(["git", "rev-parse", "--verify", "HEAD"], repo_root).returncode == 0
+    diff_flags = ["diff", "--no-ext-diff", "--no-color"]
+
+    status_text = ""
+    stat_parts: List[str] = []
+    body_parts: List[str] = []
+
+    if staged:
+        mode_label = "Staged changes (git diff --cached)"
+        status_text = run_git(["diff", "--cached", "--no-ext-diff", "--no-color", "--name-status"], repo_root).strip()
+        stat_out = run_git([*diff_flags, "--cached", "--stat"], repo_root).strip()
+        if stat_out:
+            stat_parts.append(stat_out)
+        diff_out = run_git([*diff_flags, "--cached", "--", *excludes], repo_root).strip()
+        if diff_out:
+            body_parts.append(diff_out)
+    elif base_ref:
+        if base_ref.startswith("-"):
+            raise ValueError(f"Invalid --base reference (cannot start with '-'): {base_ref}")
+        run_git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], repo_root)
+        if not has_head:
+            raise RuntimeError("--base requires an existing HEAD commit in the repository.")
+        merge_base = run_git(["merge-base", base_ref, "HEAD"], repo_root).strip()
+        mode_label = f"Net diff from merge-base({base_ref}, HEAD) to working tree"
+        status_text = run_git(["-c", "color.status=false", "status", "--short"], repo_root).strip()
+        stat_out = run_git([*diff_flags, "--stat", merge_base], repo_root).strip()
+        if stat_out:
+            stat_parts.append(stat_out)
+        diff_out = run_git([*diff_flags, merge_base, "--", *excludes], repo_root).strip()
+        if diff_out:
+            body_parts.append(diff_out)
+    else:
+        mode_label = "Working tree + staged changes (vs HEAD)" if has_head else "Working tree + staged changes (no HEAD commit yet)"
+        status_text = run_git(["-c", "color.status=false", "status", "--short"], repo_root).strip()
+
+        if has_head:
+            stat_out = run_git([*diff_flags, "HEAD", "--stat"], repo_root).strip()
+            if stat_out:
+                stat_parts.append(stat_out)
+            diff_out = run_git([*diff_flags, "HEAD", "--", *excludes], repo_root).strip()
+            if diff_out:
+                body_parts.append(diff_out)
+        else:
+            cached_stat = run_git([*diff_flags, "--cached", "--stat"], repo_root).strip()
+            wt_stat = run_git([*diff_flags, "--stat"], repo_root).strip()
+            if cached_stat:
+                stat_parts.append(f"[Staged]\n{cached_stat}")
+            if wt_stat:
+                stat_parts.append(f"[Unstaged]\n{wt_stat}")
+            cached_diff = run_git([*diff_flags, "--cached", "--", *excludes], repo_root).strip()
+            wt_diff = run_git([*diff_flags, "--", *excludes], repo_root).strip()
+            if cached_diff:
+                body_parts.append(f"=== Staged diff ===\n{cached_diff}")
+            if wt_diff:
+                body_parts.append(f"=== Unstaged diff ===\n{wt_diff}")
+
+    raw_diff_body = "\n\n".join(body_parts).strip()
+    body, was_truncated = truncate_utf8_bytes(raw_diff_body, max_bytes)
+    used_bytes = len(body.encode("utf-8", errors="replace"))
+
+    if not staged:
+        untracked_raw = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            repo_root,
+            text=False,
+        )
+        untracked_paths = [
+            p for p in untracked_raw.decode("utf-8", errors="replace").split("\0") if p
+        ]
+        if untracked_paths:
+            untracked_stat = "\n".join(f" {p} (untracked)" for p in untracked_paths)
+            stat_parts.append(f"[Untracked files]\n{untracked_stat}")
+            untracked_chunks: List[str] = []
+            for rel in untracked_paths:
+                if is_noisy_file(rel):
+                    entry = f"=== Untracked File: {rel} ===\n[Skipped noisy lock/artifact file body]"
+                    untracked_chunks.append(entry)
+                    used_bytes += len(entry.encode("utf-8", errors="replace"))
+                    continue
+                remaining = max_bytes - used_bytes
+                if remaining <= 256:
+                    was_truncated = True
+                    continue
+                header = f"=== Untracked File: {rel} ===\n"
+                content, file_truncated, skip_reason = read_text_file_bounded(
+                    repo_root / rel,
+                    max(0, remaining - len(header.encode("utf-8"))),
+                )
+                if skip_reason:
+                    entry = f"{header}[{skip_reason}]"
+                else:
+                    entry = f"{header}{content}"
+                    if file_truncated:
+                        was_truncated = True
+                untracked_chunks.append(entry)
+                used_bytes += len(entry.encode("utf-8", errors="replace"))
+            if untracked_chunks:
+                untracked_joined = "\n\n".join(untracked_chunks)
+                body = f"{body}\n\n{untracked_joined}".strip() if body else untracked_joined
+
+    stat_text = "\n\n".join(stat_parts).strip()
+    has_changes = bool(status_text or stat_text or body)
+
+    if was_truncated:
+        body += (
+            f"\n\n[TRUNCATED: inline diff reached {max_bytes} bytes limit; "
+            "inspect remaining changed files via read_file based on git diff --stat above.]"
+        )
+
+    return {
+        "mode_label": mode_label,
+        "review_cwd": repo_root,
+        "status": cap_meta_text(status_text, "git status"),
+        "stat": cap_meta_text(stat_text, "git diff --stat"),
+        "body": body,
+        "has_changes": has_changes,
+    }
+
+
+def run_verification_test(test_cmd: str, target_dir: Path, timeout: int) -> Tuple[int, str]:
+    """Run local verification command non-interactively and capture exit code + tail output."""
+    try:
+        proc = subprocess.run(
+            test_cmd,
+            shell=True,
+            cwd=str(target_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        output = proc.stdout or ""
+        rc = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        output = f"{partial}\n[VERIFICATION TEST TIMED OUT after {timeout}s]".strip()
+        rc = 124
+
+    if len(output) > 4000:
+        output = "[...truncated earlier output...]\n" + output[-4000:]
+    return rc, output.strip()
+
+
+def build_review_prompt(
+    collected: Dict[str, Any],
+    context: Optional[str],
+    deep: bool,
+    test_cmd: Optional[str],
+    test_exit_code: Optional[int],
+    test_output: Optional[str],
+    is_resume: bool,
+) -> str:
+    """Build the structured review prompt for the read-only reviewer."""
+    parts: List[str] = [
+        "你是独立只读代码终审员（非主控）。严禁修改文件、严禁执行命令、严禁递归调用 swarm 或 g4-review。",
+        "如果需要核实上下文或调用方，只能使用 read_file 读取仓库内文件，绝不能凭猜测下结论。",
+        "",
+        "## 审查分级标准",
+        "- **blocking（阻断级）**：仅列出真实可复现、且能说清具体触发路径的严重缺陷：",
+        "  1. 资金/数值计算错误",
+        "  2. 数据丢失、损坏或状态破坏",
+        "  3. 越权、认证/权限绕过或严重安全漏洞",
+        "  4. 发错外部消息或产生不可逆错误外部副作用",
+        "  5. 发布事故、未捕获崩溃、核心接口契约破坏，或已执行的验证测试失败",
+        "  每条 blocking 必须明确给出 `file`、`issue`、`trigger`（如何触发）和 `fix`（怎么修）。",
+        "- **suggestions（建议级）**：代码风格、轻微重构、命名优化、或依赖极罕见巧合的防御性建议，统一放进 `suggestions`，不要放进 `blocking`。",
+        "- **verdict**：若 `blocking` 非空或验证测试失败，必须返回 `BLOCK`；否则返回 `PASS`。",
+    ]
+
+    if deep:
+        parts.extend(
+            [
+                "",
+                "## 深度安全与完整性检查重点（--deep 已开启）",
+                "- 重点核查：权限校验与登录态边界、金额与数值精度、并发/重试幂等性、外部通知与持久化写入防误触发、注入与密钥泄露风险。",
+            ]
+        )
+
+    if is_resume:
+        parts.extend(
+            [
+                "",
+                "## 复审说明",
+                "这是修复上一轮反馈后的复审。请核实上一轮提出的 blocking 问题是否已真正解决，且本次修改未引入新的阻断缺陷。",
+            ]
+        )
+
+    if context:
+        parts.extend(["", "## 任务背景 / 原始需求", context.strip()])
+
+    if test_cmd is not None:
+        status_note = (
+            "PASSED (exit code 0)"
+            if test_exit_code == 0
+            else f"[VERIFICATION TEST FAILED: exit code {test_exit_code}]"
+        )
+        parts.extend(
+            [
+                "",
+                "## 本地验证命令实测结果",
+                f"- 命令: `{test_cmd}`",
+                f"- 结果: {status_note}",
+                "```text",
+                test_output if test_output else "(no output)",
+                "```",
+            ]
+        )
+        if test_exit_code != 0:
+            parts.append("注意：验证命令失败属于明确的阻断级问题，verdict 必须为 BLOCK。")
+
+    parts.extend(["", f"## 审查范围（{collected['mode_label']}）"])
+    if collected["status"]:
+        parts.extend(["### Git Status", "```text", collected["status"], "```"])
+    if collected["stat"]:
+        parts.extend(["### 变更统计", "```text", collected["stat"], "```"])
+    if collected["body"]:
+        parts.extend(["### Diff / 文件内容", "```diff", collected["body"], "```"])
+
+    parts.extend(["", "请严格按照 JSON Schema 输出最终审查结果（使用简体中文）。"])
+    return "\n".join(parts)
+
+
+def parse_agy_envelope(stdout: str) -> Dict[str, Any]:
+    """Parse JSON envelope emitted by `agy --output-format json`."""
+    raw = stdout.strip()
+    if not raw:
+        raise ValueError("agy returned empty stdout")
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        idx = raw.find("{")
+        if idx == -1:
+            raise ValueError(f"Unexpected non-JSON output from agy: {raw[:400]}")
+        decoder = json.JSONDecoder()
+        obj, _ = decoder.raw_decode(raw[idx:])
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected JSON object from agy, got {type(obj).__name__}")
+    return obj
+
+
+def validate_structured_review(structured: Any) -> Tuple[str, str, List[Dict[str, str]], List[Dict[str, str]]]:
+    """Validate structured reviewer output strictly (fail-closed)."""
+    if not isinstance(structured, dict):
+        raise ValueError(f"Expected structured_output object, got {type(structured).__name__}")
+
+    raw_verdict = structured.get("verdict")
+    if raw_verdict not in ("PASS", "BLOCK"):
+        raise ValueError(f"Invalid or missing verdict in reviewer output: {raw_verdict!r}")
+
+    raw_blocking = structured.get("blocking")
+    raw_suggestions = structured.get("suggestions")
+    if not isinstance(raw_blocking, list) or not isinstance(raw_suggestions, list):
+        raise ValueError("Reviewer output 'blocking' and 'suggestions' must be arrays.")
+
+    blocking: List[Dict[str, str]] = []
+    for item in raw_blocking:
+        if not isinstance(item, dict):
+            raise ValueError("Each blocking item must be an object.")
+        blocking.append({k: str(v) for k, v in item.items()})
+
+    suggestions: List[Dict[str, str]] = []
+    for item in raw_suggestions:
+        if not isinstance(item, dict):
+            raise ValueError("Each suggestion item must be an object.")
+        suggestions.append({k: str(v) for k, v in item.items()})
+
+    summary = str(structured.get("summary") or "").strip()
+    verdict = "BLOCK" if raw_verdict == "BLOCK" or len(blocking) > 0 else "PASS"
+    return verdict, summary, blocking, suggestions
+
+
+def build_resume_command(args: argparse.Namespace, conversation_id: str) -> str:
+    """Reconstruct a copyable --resume command preserving active scope and flags."""
+    cmd_parts = ["g4-review", "--resume", conversation_id]
+    if args.dir != ".":
+        cmd_parts.extend(["--dir", args.dir])
+    if args.staged:
+        cmd_parts.append("--staged")
+    elif args.base:
+        cmd_parts.extend(["--base", args.base])
+    elif args.files:
+        cmd_parts.append("--files")
+        cmd_parts.extend(args.files)
+    if args.deep:
+        cmd_parts.append("--deep")
+    if args.model:
+        cmd_parts.extend(["--model", args.model])
+    if args.test:
+        cmd_parts.extend(["--test", args.test])
+    if args.context:
+        cmd_parts.extend(["--context", args.context])
+    if args.max_diff_bytes != 80000:
+        cmd_parts.extend(["--max-diff-bytes", str(args.max_diff_bytes)])
+    if args.timeout != 300:
+        cmd_parts.extend(["--timeout", str(args.timeout)])
+    return " ".join(shlex.quote(part) for part in cmd_parts)
+
+
+def format_human_report(result: Dict[str, Any], args: argparse.Namespace) -> str:
+    """Format review result for human terminal output."""
+    verdict = result["verdict"]
+    badge = "✅ PASS" if verdict == "PASS" else "❌ BLOCK"
+    mode_tag = " [DEEP]" if args.deep else ""
+    lines = [
+        f"=== g4-review{mode_tag}: {badge} ===",
+        f"Model: {result['model']}",
+    ]
+    if result.get("conversation_id"):
+        lines.append(f"Conversation ID: {result['conversation_id']}")
+    if result.get("test_exit_code") is not None:
+        lines.append(f"Test Exit Code: {result['test_exit_code']}")
+    lines.extend(["", f"Summary: {result['summary']}"])
+
+    blocking = result.get("blocking") or []
+    lines.append("")
+    if blocking:
+        lines.append(f"Blocking Issues ({len(blocking)}):")
+        for idx, item in enumerate(blocking, 1):
+            lines.append(f"  {idx}. [{item.get('file', '?')}] {item.get('issue', '')}")
+            lines.append(f"     Trigger: {item.get('trigger', '')}")
+            lines.append(f"     Fix: {item.get('fix', '')}")
+    else:
+        lines.append("Blocking Issues (0): None")
+
+    suggestions = result.get("suggestions") or []
+    lines.append("")
+    if suggestions:
+        lines.append(f"Suggestions ({len(suggestions)}):")
+        for idx, item in enumerate(suggestions, 1):
+            lines.append(f"  {idx}. [{item.get('file', '?')}] {item.get('note', '')}")
+    else:
+        lines.append("Suggestions (0): None")
+
+    if verdict == "BLOCK" and result.get("conversation_id"):
+        lines.extend(
+            [
+                "",
+                "Next (after fixing blocking issues):",
+                f"  {build_resume_command(args, result['conversation_id'])}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="g4-review",
+        description="Read-only hard-gate code reviewer powered by Antigravity CLI (agy).",
+    )
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--staged", action="store_true", help="Review only staged changes (git diff --cached).")
+    scope.add_argument("--base", metavar="REF", help="Review net diff from merge-base(REF, HEAD) to working tree.")
+    scope.add_argument("--files", nargs="+", metavar="PATH", help="Review specific files (works outside git).")
+
+    parser.add_argument("--dir", default=".", metavar="PATH", help="Target directory (default: current directory).")
+    parser.add_argument("--test", metavar="CMD", help="Verification command to run before review.")
+    parser.add_argument("--context", metavar="TEXT", help="Task goal or requirement background for the reviewer.")
+    parser.add_argument("--deep", action="store_true", help="Enable deep security/integrity review (defaults to gemini-4-argon-high).")
+    parser.add_argument("--model", metavar="MODEL_ID", help="Override reviewer model ID.")
+    parser.add_argument("--resume", metavar="CONVERSATION_ID", help="Resume a previous review conversation for round-2 verification.")
+    parser.add_argument("--max-diff-bytes", type=int, default=80000, metavar="N", help="Max bytes of diff/file content to inline (default: 80000).")
+    parser.add_argument("--timeout", type=int, default=300, metavar="SEC", help="Timeout in seconds for --test and agy commands (default: 300).")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON instead of formatted text.")
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    if args.max_diff_bytes <= 0:
+        print("Error: --max-diff-bytes must be a positive integer.", file=sys.stderr)
+        return 1
+    if args.timeout <= 0:
+        print("Error: --timeout must be a positive integer.", file=sys.stderr)
+        return 1
+
+    target_dir = Path(args.dir).resolve()
+    if not target_dir.is_dir():
+        print(f"Error: target directory does not exist: {target_dir}", file=sys.stderr)
+        return 1
+
+    agy_bin = shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
+    if not os.path.isfile(agy_bin) or not os.access(agy_bin, os.X_OK):
+        print("Error: Antigravity CLI (agy) not found or not executable.", file=sys.stderr)
+        return 1
+
+    model = args.model or ("gemini-4-argon-high" if args.deep else "gemini-4-carbon-high")
+
+    try:
+        if args.files:
+            collected = collect_explicit_files(target_dir, args.files, args.max_diff_bytes)
+        else:
+            collected = collect_git_changes(target_dir, args.staged, args.base, args.max_diff_bytes)
+    except Exception as exc:
+        print(f"Error collecting review target: {exc}", file=sys.stderr)
+        return 1
+
+    test_exit_code: Optional[int] = None
+    test_output: Optional[str] = None
+    if args.test:
+        test_dir = collected.get("review_cwd", target_dir)
+        test_exit_code, test_output = run_verification_test(args.test, test_dir, args.timeout)
+
+    if not collected["has_changes"]:
+        if args.resume:
+            print(
+                "Error: --resume specified, but no changes were found in the current scope. "
+                "Re-run with the same scope flags from round 1 (e.g. --base, --files, --staged, --dir).",
+                file=sys.stderr,
+            )
+            return 1
+
+        if test_exit_code is not None and test_exit_code != 0:
+            fail_result = {
+                "verdict": "BLOCK",
+                "summary": f"Verification command failed (exit code {test_exit_code}) with no uncommitted changes in scope.",
+                "blocking": [
+                    {
+                        "file": "(verification test)",
+                        "issue": f"Verification command failed with exit code {test_exit_code}: {args.test}",
+                        "trigger": f"Running `{args.test}` returned exit code {test_exit_code}. Output:\n{test_output or '(no output)'}",
+                        "fix": "Fix the failing implementation or test until the verification command passes (exit code 0).",
+                    }
+                ],
+                "suggestions": [],
+                "conversation_id": None,
+                "model": model,
+                "test_exit_code": test_exit_code,
+            }
+            if args.json:
+                print(json.dumps(fail_result, ensure_ascii=False, indent=2))
+            else:
+                print(format_human_report(fail_result, args))
+            return 2
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "verdict": "PASS",
+                        "summary": "No changes to review.",
+                        "blocking": [],
+                        "suggestions": [],
+                        "conversation_id": None,
+                        "model": model,
+                        "test_exit_code": test_exit_code,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("No changes to review.")
+        return 0
+
+    prompt = build_review_prompt(
+        collected=collected,
+        context=args.context,
+        deep=args.deep,
+        test_cmd=args.test,
+        test_exit_code=test_exit_code,
+        test_output=test_output,
+        is_resume=bool(args.resume),
+    )
+
+    cmd = [
+        agy_bin,
+        "-p",
+        prompt,
+        "--model",
+        model,
+        "--disable-slash-commands",
+        "--settings",
+        READ_ONLY_SETTINGS,
+        "--output-format",
+        "json",
+        "--json-schema",
+        REVIEW_SCHEMA,
+    ]
+    if args.resume:
+        cmd.extend(["--conversation", args.resume])
+
+    try:
+        proc = run_cmd(cmd, collected["review_cwd"], timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        print(f"Error: agy review timed out after {args.timeout}s.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Error executing agy review ({exc}). Try reducing --max-diff-bytes.", file=sys.stderr)
+        return 1
+
+    if proc.returncode != 0:
+        err_detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        print(f"Error running agy review: {err_detail}", file=sys.stderr)
+        return 1
+
+    try:
+        envelope = parse_agy_envelope(proc.stdout)
+    except Exception as exc:
+        print(f"Error parsing agy JSON output: {exc}", file=sys.stderr)
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
+        return 1
+
+    if envelope.get("status") != "SUCCESS":
+        print(f"Error from agy: {envelope.get('error') or envelope}", file=sys.stderr)
+        return 1
+
+    structured = envelope.get("structured_output")
+    if structured is None:
+        resp_text = envelope.get("response") or ""
+        try:
+            structured = json.loads(resp_text)
+        except json.JSONDecodeError as exc:
+            print(f"Error: agy did not return structured_output ({exc}). Raw response: {resp_text[:400]}", file=sys.stderr)
+            return 1
+
+    try:
+        verdict, summary, blocking, suggestions = validate_structured_review(structured)
+    except ValueError as exc:
+        print(f"Error validating reviewer structured output: {exc}", file=sys.stderr)
+        return 1
+
+    if test_exit_code is not None and test_exit_code != 0:
+        verdict = "BLOCK"
+        if not blocking:
+            blocking = [
+                {
+                    "file": "(verification test)",
+                    "issue": f"Verification command failed with exit code {test_exit_code}: {args.test}",
+                    "trigger": f"Running `{args.test}` returned exit code {test_exit_code}.",
+                    "fix": "Fix the failing code or test until the verification command passes (exit code 0).",
+                }
+            ]
+        if not summary:
+            summary = f"Verification command failed with exit code {test_exit_code}."
+
+    result = {
+        "verdict": verdict,
+        "summary": summary,
+        "blocking": blocking,
+        "suggestions": suggestions,
+        "conversation_id": envelope.get("conversation_id"),
+        "model": model,
+        "test_exit_code": test_exit_code,
+    }
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_human_report(result, args))
+
+    return 2 if verdict == "BLOCK" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
