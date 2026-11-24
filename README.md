@@ -11,7 +11,7 @@
 把下面这段话直接复制发送给你的 Antigravity（无需你手动建目录或配置权限，若你本机已有自定义 `GEMINI.md` 也会先备份再安全合并）：
 
 ```text
-请从 GitHub 组织 lhg-x 下的公开仓库 gemini4-trio 拉取最新版，帮我把仓库里的全局规则 GEMINI.md 装到 ~/.gemini/GEMINI.md（如果我本地已经有 GEMINI.md，请先备份再把新规则合并进去，别覆盖我原有的配置），再把 g4-review 安装到 ~/.local/bin/g4-review 并赋予可执行权限，最后跑一遍 g4-review --help 和临时仓库冒烟测试确认可用。
+请从 GitHub 组织 lhg-x 下的公开仓库 gemini4-trio 拉取最新版，帮我把仓库里的全局规则 GEMINI.md 装到 ~/.gemini/GEMINI.md（如果我本地已经有 GEMINI.md，请先备份再把新规则合并进去，别覆盖我原有的配置），再把 g4-review 安装到 ~/.local/bin/g4-review 并赋予可执行权限，并把可选按需技能 skills/ux-motion-polish 同步到 ~/.gemini/config/skills/ux-motion-polish，最后跑一遍 g4-review --help 和临时仓库冒烟测试确认可用。
 ```
 
 ---
@@ -105,6 +105,18 @@ chmod +x .git/hooks/pre-commit
 
 - 本方案中的所有 Gemini 4 元素（`Neon` / `Carbon` / `Hydrogen` / `Argon`）共享同一个 **Antigravity 基础额度池**，因此 [GEMINI.md](GEMINI.md) 中内置了“克制派活”原则：50 行以内小改与前端联调由主控直接做完，不拉 `swarm`。
 - Antigravity 基础额度与消费端 Gemini Web / App 相互独立；仅当开启超额使用付费 AI Credits 时才会扣共用积分池。
+
+---
+
+## 按需扩展：`ux-motion-polish`（前期设计 / 收尾 UX 与动效打磨）
+
+仓库同时内置了一套可选按需 Skill（[skills/ux-motion-polish/SKILL.md](skills/ux-motion-polish/SKILL.md)，`install.sh` 会自动安装到 `~/.gemini/config/skills/ux-motion-polish/`）：
+
+- **平时零消耗**：日常写功能、做后端或修 Bug 时**不会加载**，不占常规会话上下文与额度。
+- **按需激活**：当你在**项目前期交互设计**或**项目收尾优化**时提到用户体验、交互减法、苹果级产品动效（或 `/ux-motion-polish`），主控 `Neon` 会自动加载该 Skill 执行闭环：
+  1. **用户体验 8 条减法审查**（“复杂留给系统，不要留给用户”）；
+  2. **按 12 类「状态变化」排查动效 + 7 条硬标准**（统一曲线节奏、可打断跟手、合成层高帧率、尊重 `prefers-reduced-motion`、覆盖手机/窄窗/宽屏/深浅色）；
+  3. **大范围打磨按需拉 `Carbon` 反方盲审 + `Neon` 浏览器亲手走查 + `g4-review` 物理只读终审**（仅验证就绪并汇报，不擅自推送或上线）。
 
 ## License
 

@@ -22,7 +22,8 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 Usage: ./install.sh [--force | --append]
 
-Installs g4-review to ~/.local/bin/g4-review and GEMINI.md to ~/.gemini/GEMINI.md.
+Installs g4-review to ~/.local/bin/g4-review, GEMINI.md to ~/.gemini/GEMINI.md,
+and optional on-demand skills (e.g. ux-motion-polish) to ~/.gemini/config/skills/.
 
 Options:
   (default)  Safe mode: backs up existing ~/.gemini/GEMINI.md and writes a
@@ -75,7 +76,22 @@ else
     echo "✓ Overwrote $TARGET_GEMINI (--force)"
   elif [ "$MODE" = "append" ]; then
     if grep -qF "# 全局工作与 Gemini 4 三角协同规则" "$TARGET_GEMINI"; then
-      echo "• $TARGET_GEMINI already contains the Gemini 4 Trio section; skipped append."
+      MISSING_SEC=0
+      while IFS= read -r sec; do
+        sec_name="${sec#*. }"
+        if [ -n "$sec_name" ] && ! grep -qF "$sec_name" "$TARGET_GEMINI"; then
+          MISSING_SEC=1
+          break
+        fi
+      done < <(grep -E '^## [0-9]+\. ' "$SRC_GEMINI")
+      if [ "$MISSING_SEC" -eq 0 ]; then
+        echo "• $TARGET_GEMINI already contains the latest Gemini 4 Trio rules; skipped append."
+      else
+        REF_COPY="${TARGET_GEMINI}.gemini4-trio"
+        cp "$SRC_GEMINI" "$REF_COPY"
+        echo "• $TARGET_GEMINI contains an earlier Gemini 4 Trio section; skipped duplicate append."
+        echo "• Latest rules reference saved -> $REF_COPY (compare/merge missing sections)."
+      fi
     else
       {
         printf '\n\n'
@@ -90,6 +106,19 @@ else
     echo "• Reference copy saved -> $REF_COPY"
     echo "  Merge manually, or re-run with --append / --force."
   fi
+fi
+
+SRC_SKILLS="$SCRIPT_DIR/skills"
+SKILLS_DEST="$GEMINI_DIR/config/skills"
+if [ -d "$SRC_SKILLS" ]; then
+  for skill_dir in "$SRC_SKILLS"/*; do
+    if [ -d "$skill_dir" ]; then
+      skill_name="$(basename "$skill_dir")"
+      mkdir -p "$SKILLS_DEST/$skill_name"
+      cp -R "$skill_dir/." "$SKILLS_DEST/$skill_name/"
+      echo "✓ Installed skill $skill_name -> $SKILLS_DEST/$skill_name"
+    fi
+  done
 fi
 
 if ! command -v agy >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/agy" ]; then
