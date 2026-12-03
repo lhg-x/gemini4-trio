@@ -76,6 +76,11 @@ else
     echo "✓ Overwrote $TARGET_GEMINI (--force)"
   elif [ "$MODE" = "append" ]; then
     if grep -qF "# 全局工作与 Gemini 4 三角协同规则" "$TARGET_GEMINI"; then
+      REF_COPY="${TARGET_GEMINI}.gemini4-trio"
+      cp "$SRC_GEMINI" "$REF_COPY"
+      echo "• $TARGET_GEMINI contains earlier v1 Gemini 4 Trio rules; skipped duplicate append."
+      echo "• Latest v2 single-agent rules saved -> $REF_COPY (compare/merge or re-run with --force to upgrade)."
+    elif grep -qF "# 全局工作与单主控精简协同规则" "$TARGET_GEMINI"; then
       MISSING_SEC=0
       while IFS= read -r sec; do
         sec_name="${sec#*. }"
@@ -85,11 +90,11 @@ else
         fi
       done < <(grep -E '^## [0-9]+\. ' "$SRC_GEMINI")
       if [ "$MISSING_SEC" -eq 0 ]; then
-        echo "• $TARGET_GEMINI already contains the latest Gemini 4 Trio rules; skipped append."
+        echo "• $TARGET_GEMINI already contains the latest v2 single-agent rules; skipped append."
       else
         REF_COPY="${TARGET_GEMINI}.gemini4-trio"
         cp "$SRC_GEMINI" "$REF_COPY"
-        echo "• $TARGET_GEMINI contains an earlier Gemini 4 Trio section; skipped duplicate append."
+        echo "• $TARGET_GEMINI contains an earlier v2 section; skipped duplicate append."
         echo "• Latest rules reference saved -> $REF_COPY (compare/merge missing sections)."
       fi
     else
